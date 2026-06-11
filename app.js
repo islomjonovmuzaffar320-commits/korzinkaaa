@@ -598,6 +598,10 @@ function exportCsv() {
 
 async function exportInvoiceTemplateExcel() {
   if (!state.stores.length || !window.XLSX) return;
+  if (!window.JSZip) {
+    showError('Библиотека JSZip не загружена. Проверьте подключение к интернету.');
+    return;
+  }
 
   const buttons = [els.exportExcelBtn, els.exportInvoiceExcelBtn];
   buttons.forEach((button) => { button.disabled = true; });
@@ -612,7 +616,7 @@ async function exportInvoiceTemplateExcel() {
       ...store,
       products: buildInvoiceProducts(store.products),
     }));
-    const output = buildCombinedInvoicePackage(templateBuffer, stores);
+    const output = await buildCombinedInvoicePackage(templateBuffer, stores);
     downloadBlob(
       output,
       `schf-korzinka-${Date.now()}.xlsx`,
@@ -654,14 +658,14 @@ function normalizeProductKey(value) {
     .replace(/[^a-zа-я0-9]+/gi, '');
 }
 
-function buildCombinedInvoicePackage(templateBuffer, stores) {
-  const archive = XLSX.CFB.read(templateBuffer, { type: 'array' });
-  const sheetEntry = findArchiveEntry(archive, 'xl/worksheets/sheet1.xml');
-  if (!sheetEntry) throw new Error('В шаблоне не найден первый лист.');
+async function buildCombinedInvoicePackage(templateBuffer, stores) {
+  const archive = await JSZip.loadAsync(templateBuffer);
+  const sheetFile = findArchiveFile(archive, 'xl/worksheets/sheet1.xml');
+  if (!sheetFile) throw new Error('В шаблоне не найден первый лист.');
 
   const parser = new DOMParser();
   const serializer = new XMLSerializer();
-  const worksheetXml = new TextDecoder('utf-8').decode(sheetEntry.content);
+  const worksheetXml = await sheetFile.async('string');
   const documentXml = parser.parseFromString(worksheetXml, 'application/xml');
   if (documentXml.getElementsByTagName('parsererror').length) {
     throw new Error('Не удалось прочитать структуру листа шаблона.');
@@ -689,17 +693,20 @@ function buildCombinedInvoicePackage(templateBuffer, stores) {
 
   if (mergeCells) mergeCells.setAttribute('count', String(templateMerges.length * stores.length));
   dimension.setAttribute('ref', `A1:V${Math.max(1, stores.length * INVOICE_BLOCK_ROWS)}`);
-  sheetEntry.content = new TextEncoder().encode(serializer.serializeToString(documentXml));
-  sheetEntry.size = sheetEntry.content.length;
-  setWorkbookToFullCalculation(archive, parser, serializer);
+  const updatedWorksheetXml = serializer.serializeToString(documentXml);
+  archive.file(sheetFile.name, updatedWorksheetXml);
+  await setWorkbookToFullCalculation(archive, parser, serializer);
+  await removeCalculationChain(archive, parser, serializer);
 
-  return XLSX.CFB.write(archive, { type: 'array', fileType: 'zip' });
+  return archive.generateAsync({ type: 'uint8array', compression: 'DEFLATE' });
 }
 
-function findArchiveEntry(archive, path) {
+function findArchiveFile(archive, path) {
   const normalized = path.replace(/\\/g, '/').toLowerCase();
-  const fullPath = archive.FullPaths.find((item) => item.replace(/\\/g, '/').toLowerCase().endsWith(normalized));
-  return fullPath ? XLSX.CFB.find(archive, fullPath) : null;
+  const fileName = Object.keys(archive.files).find((item) => (
+    !archive.files[item].dir && item.replace(/\\/g, '/').toLowerCase().endsWith(normalized)
+  ));
+  return fileName ? archive.files[fileName] : null;
 }
 
 function appendTemplateXmlBlock(documentXml, sheetData, templateRows, rowOffset) {
@@ -856,11 +863,11 @@ function setXmlCell(documentXml, cellMap, address, value, formula = '') {
   cell.appendChild(inlineString);
 }
 
-function setWorkbookToFullCalculation(archive, parser, serializer) {
-  const workbookEntry = findArchiveEntry(archive, 'xl/workbook.xml');
-  if (!workbookEntry) return;
+async function setWorkbookToFullCalculation(archive, parser, serializer) {
+  const workbookFile = findArchiveFile(archive, 'xl/workbook.xml');
+  if (!workbookFile) return;
   const workbookXml = parser.parseFromString(
-    new TextDecoder('utf-8').decode(workbookEntry.content),
+    await workbookFile.async('string'),
     'application/xml',
   );
   const namespace = workbookXml.documentElement.namespaceURI;
@@ -873,8 +880,36 @@ function setWorkbookToFullCalculation(archive, parser, serializer) {
   calcPr.setAttribute('calcId', '0');
   calcPr.setAttribute('fullCalcOnLoad', '1');
   calcPr.setAttribute('forceFullCalc', '1');
-  workbookEntry.content = new TextEncoder().encode(serializer.serializeToString(workbookXml));
-  workbookEntry.size = workbookEntry.content.length;
+  archive.file(workbookFile.name, serializer.serializeToString(workbookXml));
+}
+
+async function removeCalculationChain(archive, parser, serializer) {
+  const calcChainFile = findArchiveFile(archive, 'xl/calcChain.xml');
+  if (calcChainFile) archive.remove(calcChainFile.name);
+
+  const workbookRelsFile = findArchiveFile(archive, 'xl/_rels/workbook.xml.rels');
+  if (workbookRelsFile) {
+    const relsXml = parser.parseFromString(await workbookRelsFile.async('string'), 'application/xml');
+    Array.from(relsXml.getElementsByTagName('Relationship')).forEach((relationship) => {
+      const type = relationship.getAttribute('Type') || '';
+      const target = relationship.getAttribute('Target') || '';
+      if (type.includes('/calcChain') || target.replace(/\\/g, '/').endsWith('calcChain.xml')) {
+        relationship.parentNode.removeChild(relationship);
+      }
+    });
+    archive.file(workbookRelsFile.name, serializer.serializeToString(relsXml));
+  }
+
+  const contentTypesFile = findArchiveFile(archive, '[Content_Types].xml');
+  if (contentTypesFile) {
+    const contentTypesXml = parser.parseFromString(await contentTypesFile.async('string'), 'application/xml');
+    Array.from(contentTypesXml.getElementsByTagName('Override')).forEach((override) => {
+      if ((override.getAttribute('PartName') || '').toLowerCase() === '/xl/calcchain.xml') {
+        override.parentNode.removeChild(override);
+      }
+    });
+    archive.file(contentTypesFile.name, serializer.serializeToString(contentTypesXml));
+  }
 }
 
 function formatRussianDate(value) {
