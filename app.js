@@ -1,6 +1,7 @@
 const VAT_RATE = 0.12;
 const SAMPLE_FILE = 'Заказы с товарами - АСОСИЙ.xls';
 const INVOICE_TEMPLATE_FILE = 'ШАБЛОН СЧФ для КОРЗИНКИ-365.xlsx';
+const JSZIP_CDN_URL = 'https://cdn.jsdelivr.net/npm/jszip@3.10.1/dist/jszip.min.js';
 const INVOICE_BLOCK_ROWS = 113;
 const INVOICE_PRODUCTS = [
   { name: 'Бум. полотенце 365 kun 2-сл 2рул', price: 7200 },
@@ -126,7 +127,7 @@ els.clearBtn.addEventListener('click', () => {
 });
 
 els.exportCsvBtn.addEventListener('click', exportCsv);
-els.exportExcelBtn.addEventListener('click', exportInvoiceTemplateExcel);
+els.exportExcelBtn.addEventListener('click', exportOrdersExcel);
 els.exportInvoiceExcelBtn.addEventListener('click', exportInvoiceTemplateExcel);
 els.printBtn.addEventListener('click', () => {
   activateTab('invoice');
@@ -590,14 +591,64 @@ function totalRow(total, showVat) {
 }
 
 function exportCsv() {
-  if (!state.stores.length) return;
+  if (!state.stores.length) {
+    showError('Сначала загрузите и разберите файл заказов.');
+    return;
+  }
   const lines = buildFlatExportRows();
   const csv = lines.map((line) => line.map(csvCell).join(';')).join('\n');
   downloadBlob(csv, `nakladnoy-${Date.now()}.csv`, 'text/csv;charset=utf-8');
 }
 
+function exportOrdersExcel() {
+  if (!state.stores.length) {
+    showError('Сначала загрузите и разберите файл заказов.');
+    return;
+  }
+  if (!window.XLSX) {
+    showError('Библиотека XLSX не загружена. Проверьте подключение к интернету.');
+    return;
+  }
+
+  try {
+    const stores = rebuildStoresForCurrentGrouping();
+    const workbook = XLSX.utils.book_new();
+    const summaryRows = buildOrdersSummaryRows(stores);
+    const summarySheet = XLSX.utils.aoa_to_sheet(summaryRows);
+    applyOrdersSheetLayout(summarySheet, summaryRows);
+    XLSX.utils.book_append_sheet(workbook, summarySheet, 'Все накладные');
+
+    stores.forEach((store) => {
+      const rows = buildStoreExportRows(store);
+      const sheet = XLSX.utils.aoa_to_sheet(rows);
+      applyOrdersSheetLayout(sheet, rows);
+      XLSX.utils.book_append_sheet(workbook, sheet, uniqueSheetName(workbook, safeSheetName(store.name)));
+    });
+
+    XLSX.writeFile(workbook, `nakladnoy-${Date.now()}.xlsx`);
+    setStatus(`<b>${state.fileName}</b>: ${stores.length} магазинов выгружено в Excel.`);
+  } catch (error) {
+    showError(`Не удалось выгрузить накладные в Excel: ${error.message}`);
+  }
+}
+
 async function exportInvoiceTemplateExcel() {
-  if (!state.stores.length || !window.XLSX) return;
+  if (!state.stores.length) {
+    showError('Сначала загрузите и разберите файл заказов.');
+    return;
+  }
+  if (!window.XLSX) {
+    showError('Библиотека XLSX не загружена. Проверьте подключение к интернету.');
+    return;
+  }
+  if (!window.JSZip) {
+    try {
+      await loadExternalScript(JSZIP_CDN_URL);
+    } catch (error) {
+      showError(`Библиотека JSZip не загружена: ${error.message}`);
+      return;
+    }
+  }
 
   const buttons = [els.exportExcelBtn, els.exportInvoiceExcelBtn];
   buttons.forEach((button) => { button.disabled = true; });
@@ -612,7 +663,7 @@ async function exportInvoiceTemplateExcel() {
       ...store,
       products: buildInvoiceProducts(store.products),
     }));
-    const output = buildCombinedInvoicePackage(templateBuffer, stores);
+    const output = await buildCombinedInvoicePackage(templateBuffer, stores);
     downloadBlob(
       output,
       `schf-korzinka-${Date.now()}.xlsx`,
@@ -654,14 +705,14 @@ function normalizeProductKey(value) {
     .replace(/[^a-zа-я0-9]+/gi, '');
 }
 
-function buildCombinedInvoicePackage(templateBuffer, stores) {
-  const archive = XLSX.CFB.read(templateBuffer, { type: 'array' });
-  const sheetEntry = findArchiveEntry(archive, 'xl/worksheets/sheet1.xml');
-  if (!sheetEntry) throw new Error('В шаблоне не найден первый лист.');
+async function buildCombinedInvoicePackage(templateBuffer, stores) {
+  const archive = await JSZip.loadAsync(templateBuffer);
+  const sheetFile = findArchiveFile(archive, 'xl/worksheets/sheet1.xml');
+  if (!sheetFile) throw new Error('В шаблоне не найден первый лист.');
 
   const parser = new DOMParser();
   const serializer = new XMLSerializer();
-  const worksheetXml = new TextDecoder('utf-8').decode(sheetEntry.content);
+  const worksheetXml = await sheetFile.async('string');
   const documentXml = parser.parseFromString(worksheetXml, 'application/xml');
   if (documentXml.getElementsByTagName('parsererror').length) {
     throw new Error('Не удалось прочитать структуру листа шаблона.');
@@ -689,17 +740,20 @@ function buildCombinedInvoicePackage(templateBuffer, stores) {
 
   if (mergeCells) mergeCells.setAttribute('count', String(templateMerges.length * stores.length));
   dimension.setAttribute('ref', `A1:V${Math.max(1, stores.length * INVOICE_BLOCK_ROWS)}`);
-  sheetEntry.content = new TextEncoder().encode(serializer.serializeToString(documentXml));
-  sheetEntry.size = sheetEntry.content.length;
-  setWorkbookToFullCalculation(archive, parser, serializer);
+  const updatedWorksheetXml = serializer.serializeToString(documentXml);
+  archive.file(sheetFile.name, updatedWorksheetXml);
+  await setWorkbookToFullCalculation(archive, parser, serializer);
+  await removeCalculationChain(archive, parser, serializer);
 
-  return XLSX.CFB.write(archive, { type: 'array', fileType: 'zip' });
+  return archive.generateAsync({ type: 'uint8array', compression: 'DEFLATE' });
 }
 
-function findArchiveEntry(archive, path) {
+function findArchiveFile(archive, path) {
   const normalized = path.replace(/\\/g, '/').toLowerCase();
-  const fullPath = archive.FullPaths.find((item) => item.replace(/\\/g, '/').toLowerCase().endsWith(normalized));
-  return fullPath ? XLSX.CFB.find(archive, fullPath) : null;
+  const fileName = Object.keys(archive.files).find((item) => (
+    !archive.files[item].dir && item.replace(/\\/g, '/').toLowerCase().endsWith(normalized)
+  ));
+  return fileName ? archive.files[fileName] : null;
 }
 
 function appendTemplateXmlBlock(documentXml, sheetData, templateRows, rowOffset) {
@@ -856,11 +910,11 @@ function setXmlCell(documentXml, cellMap, address, value, formula = '') {
   cell.appendChild(inlineString);
 }
 
-function setWorkbookToFullCalculation(archive, parser, serializer) {
-  const workbookEntry = findArchiveEntry(archive, 'xl/workbook.xml');
-  if (!workbookEntry) return;
+async function setWorkbookToFullCalculation(archive, parser, serializer) {
+  const workbookFile = findArchiveFile(archive, 'xl/workbook.xml');
+  if (!workbookFile) return;
   const workbookXml = parser.parseFromString(
-    new TextDecoder('utf-8').decode(workbookEntry.content),
+    await workbookFile.async('string'),
     'application/xml',
   );
   const namespace = workbookXml.documentElement.namespaceURI;
@@ -873,8 +927,36 @@ function setWorkbookToFullCalculation(archive, parser, serializer) {
   calcPr.setAttribute('calcId', '0');
   calcPr.setAttribute('fullCalcOnLoad', '1');
   calcPr.setAttribute('forceFullCalc', '1');
-  workbookEntry.content = new TextEncoder().encode(serializer.serializeToString(workbookXml));
-  workbookEntry.size = workbookEntry.content.length;
+  archive.file(workbookFile.name, serializer.serializeToString(workbookXml));
+}
+
+async function removeCalculationChain(archive, parser, serializer) {
+  const calcChainFile = findArchiveFile(archive, 'xl/calcChain.xml');
+  if (calcChainFile) archive.remove(calcChainFile.name);
+
+  const workbookRelsFile = findArchiveFile(archive, 'xl/_rels/workbook.xml.rels');
+  if (workbookRelsFile) {
+    const relsXml = parser.parseFromString(await workbookRelsFile.async('string'), 'application/xml');
+    Array.from(relsXml.getElementsByTagName('Relationship')).forEach((relationship) => {
+      const type = relationship.getAttribute('Type') || '';
+      const target = relationship.getAttribute('Target') || '';
+      if (type.includes('/calcChain') || target.replace(/\\/g, '/').endsWith('calcChain.xml')) {
+        relationship.parentNode.removeChild(relationship);
+      }
+    });
+    archive.file(workbookRelsFile.name, serializer.serializeToString(relsXml));
+  }
+
+  const contentTypesFile = findArchiveFile(archive, '[Content_Types].xml');
+  if (contentTypesFile) {
+    const contentTypesXml = parser.parseFromString(await contentTypesFile.async('string'), 'application/xml');
+    Array.from(contentTypesXml.getElementsByTagName('Override')).forEach((override) => {
+      if ((override.getAttribute('PartName') || '').toLowerCase() === '/xl/calcchain.xml') {
+        override.parentNode.removeChild(override);
+      }
+    });
+    archive.file(contentTypesFile.name, serializer.serializeToString(contentTypesXml));
+  }
 }
 
 function formatRussianDate(value) {
@@ -901,12 +983,128 @@ function buildFlatExportRows() {
   return lines;
 }
 
+
+function buildOrdersSummaryRows(stores) {
+  const rows = [['Магазин', 'Товар', 'Кол-во', 'Цена', 'Стоимость', 'НДС 12%', 'Стоимость с НДС']];
+  stores.forEach((store) => {
+    store.products.forEach((item) => rows.push([
+      store.name,
+      item.name,
+      normalizeNumber(item.quantity),
+      roundMoney(item.price),
+      roundMoney(item.net),
+      roundMoney(item.vat),
+      roundMoney(item.gross),
+    ]));
+    const total = totals(store.products);
+    rows.push([`${store.name} — Итого`, '', normalizeNumber(total.quantity), '', roundMoney(total.net), roundMoney(total.vat), roundMoney(total.gross)]);
+    rows.push([]);
+  });
+  return rows;
+}
+
+function buildStoreExportRows(store) {
+  const total = totals(store.products);
+  return [
+    ['Магазин', store.name],
+    ['Блоков объединено', store.parts],
+    [],
+    ['№', 'Товар', 'Кол-во', 'Цена', 'Стоимость', 'НДС 12%', 'Стоимость с НДС'],
+    ...store.products.map((item, index) => [
+      index + 1,
+      item.name,
+      normalizeNumber(item.quantity),
+      roundMoney(item.price),
+      roundMoney(item.net),
+      roundMoney(item.vat),
+      roundMoney(item.gross),
+    ]),
+    ['Итого', '', normalizeNumber(total.quantity), '', roundMoney(total.net), roundMoney(total.vat), roundMoney(total.gross)],
+  ];
+}
+
+function applyOrdersSheetLayout(sheet, rows) {
+  const range = XLSX.utils.decode_range(sheet['!ref']);
+  sheet['!cols'] = [
+    { wch: 28 },
+    { wch: 52 },
+    { wch: 12 },
+    { wch: 14 },
+    { wch: 16 },
+    { wch: 16 },
+    { wch: 18 },
+  ];
+  sheet['!autofilter'] = { ref: XLSX.utils.encode_range(range) };
+
+  for (let rowIndex = 0; rowIndex < rows.length; rowIndex += 1) {
+    for (let columnIndex = 0; columnIndex <= range.e.c; columnIndex += 1) {
+      const address = XLSX.utils.encode_cell({ r: rowIndex, c: columnIndex });
+      const cell = sheet[address];
+      if (!cell) continue;
+      const isHeader = rows[rowIndex]?.some((value) => ['Магазин', '№'].includes(value)) && rowIndex <= 3;
+      const isTotal = normalizeText(rows[rowIndex]?.[0]).includes('итого');
+      cell.s = {
+        font: { bold: isHeader || isTotal },
+        alignment: { vertical: 'center', wrapText: true },
+        border: {
+          top: { style: 'thin', color: { rgb: 'D9E2EF' } },
+          bottom: { style: 'thin', color: { rgb: 'D9E2EF' } },
+          left: { style: 'thin', color: { rgb: 'D9E2EF' } },
+          right: { style: 'thin', color: { rgb: 'D9E2EF' } },
+        },
+      };
+      if (isHeader || isTotal) {
+        cell.s.fill = { fgColor: { rgb: isTotal ? 'F8FAFC' : 'EAF2FF' } };
+      }
+      if (columnIndex >= 2 && typeof cell.v === 'number') cell.z = '#,##0.00';
+    }
+  }
+}
+
+function uniqueSheetName(workbook, name) {
+  const existingNames = new Set(workbook.SheetNames.map((sheetName) => sheetName.toLowerCase()));
+  const baseName = safeSheetName(name);
+  if (!existingNames.has(baseName.toLowerCase())) return baseName;
+
+  for (let index = 2; index < 1000; index += 1) {
+    const suffix = ` ${index}`;
+    const candidate = safeSheetName(`${baseName.slice(0, 31 - suffix.length)}${suffix}`);
+    if (!existingNames.has(candidate.toLowerCase())) return candidate;
+  }
+  return safeSheetName(`${Date.now()}`);
+}
+
 function safeSheetName(name) {
   return String(name || 'Sheet').replace(/[:\\/?*\[\]]/g, ' ').slice(0, 31) || 'Sheet';
 }
 
 function csvCell(value) {
   return `"${String(value ?? '').replace(/"/g, '""')}"`;
+}
+
+
+function loadExternalScript(src) {
+  return new Promise((resolve, reject) => {
+    const existingScript = document.querySelector(`script[src="${src}"]`);
+    if (existingScript) {
+      existingScript.addEventListener('load', resolve, { once: true });
+      if (existingScript.dataset.loadFailed === 'true') {
+        reject(new Error('проверьте подключение к интернету'));
+        return;
+      }
+      existingScript.addEventListener('error', () => reject(new Error('проверьте подключение к интернету')), { once: true });
+      return;
+    }
+
+    const script = document.createElement('script');
+    script.src = src;
+    script.onload = resolve;
+    script.onerror = () => {
+      script.dataset.loadFailed = 'true';
+      reject(new Error('проверьте подключение к интернету'));
+    };
+    document.head.appendChild(script);
+  });
 }
 
 function downloadBlob(content, name, type) {
